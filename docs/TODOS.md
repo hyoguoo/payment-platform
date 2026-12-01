@@ -17,6 +17,8 @@
 | KAFKA-OFFSET-RESET | 운영 컨슈머의 `auto.offset.reset`이 기본값 `latest`다 | 없음 | 운영 설정 어디에도 없어 Kafka 기본 `latest`가 적용된다. 새 환경의 첫 기동, 그룹 이름 변경, 그룹이 빈 채로 오프셋 보존 기간(브로커 기본 7일)이 지난 뒤에는 그 사이 쌓인 메시지를 건너뛴다. 통합 테스트 6곳은 `earliest`를 명시한다. 받는 쪽마다 멱등 처리가 있어 `earliest`를 명시해도 중복은 걸러진다. 2026-11-08 Kafka 소비 정책 점검에서 확인 |
 | REPLICA-ROUTING | 읽기 복제본을 상시 운영으로 올릴 때 첫 조회 공백 확인 | 없음 | [아래](#replica-routing--읽기-복제본-상시-운영-전-확인) |
 | STOCK-GATE-NODE-BATCHING | 재고 게이트의 캐시 왕복을 Redis 노드 단위로 묶기 | 없음(병목으로 드러나면) | [아래](#stock-gate-node-batching--캐시-왕복을-노드-단위로-묶기) |
+| STOCK-CACHE-SYNC-VERIFY | 캐시(`redis-stock`)와 DB(product) 간 재고 동기화 방식과 정합성 검증 방법 정의·구현 | 없음 | [아래](#stock-cache-sync-verify--캐시-db-재고-동기화-방식-및-검증-방법) |
+| STOCK-DECREMENT-PARALLEL | 다상품 주문의 재고 차감을 순차 반복에서 병렬 처리로 변경 | 없음 | [아래](#stock-decrement-parallel--재고-차감-병렬-처리로-변경) |
 | CONFIRM-IDEMPOTENCY-KEY | 확정 요청에 `Idempotency-Key` 헤더가 없다 | 없음 | 주문 접수에는 헤더가 있으나 확정에는 없다. 재고 게이트 작업에서 주문 단위 선점으로 대응했고 헤더 도입은 범위 밖으로 남겼다 |
 | WIKI-BROKEN-REFS | 위키의 끊긴 참조 2곳 | 위키 저장소 | `architecture.md`의 FCG 상세 링크가 `pg-confirm-flow`를 가리키는데 그 문서에 FCG 설명이 없다. `message-delivery-and-dedupe.md` 서두가 DLQ 처리를 다룬다고 하는데 본문에 DLQ 절이 없다 |
 | BLOG-POST-2 | 블로그 2편 "재시도 소진 이후 처리" | blog 저장소 | 1편(모놀리식 → 4서비스 분리, `msa-transition-decisions.md`)은 끝났다. 1편 결말이 "payment→pg HTTP 조회 통로를 두지 않은 결정이 넉 달 뒤 문제가 됐다"로 이어지게 써 뒀다. 소재는 `docs/archive/retry-exhaustion-disposition/` |
@@ -100,6 +102,23 @@
 - 재고 게이트가 상품 단위로 나뉘면서 캐시 왕복이 주문당 1회에서 선점 1 + 상품 N + 해제 1회로 늘었다. 라이브 실측(2026-08-18)에서 확정 요청 중앙값이 상품 1개 25.6ms, 2개 32.3ms, 3개 36.3ms로, 왕복 하나에 약 5ms씩 늘었다.
 - 키가 상품 기준 해시태그라 같은 노드에 떨어진 상품은 스크립트 하나로 묶을 수 있다. 그러면 왕복이 노드 수에 비례한다.
 - 원자성이 노드 그룹 안에서만 성립하는 구조가 더해지므로, 왕복이 실제 병목으로 드러날 때 도입한다.
+
+### STOCK-CACHE-SYNC-VERIFY — 캐시-DB 재고 동기화 방식 및 검증 방법
+
+- **현재 상태**: 부팅 직후 1회 시드(`scripts/seed-stock.sh`)와 트래픽 유휴 시점 전제의 관리자 단건 덮어쓰기(`StockResyncUseCase`, `POST /admin/stock/resync/{productId}`)만 있다. `StockResyncUseCase`는 `StockHoldRecordRepository`로 `NOISE` 건수를 사전·사후 확인만 할 뿐 진행 중 선차감이나 미반영 확정 이벤트를 반영한 안전한 동기화 경로가 없고, 운영 중 캐시(`redis-stock`)와 product DB(`stock`)의 발산을 주기적·상시적으로 검증하는 수단도 없다(`scripts/quality/settlement.py`는 부하 측정 종료 후 유휴 상태 대조 전용).
+- **할 일**:
+  - **동기화 방식**: 진행 중 선차감(`NOISE`)과 미확정(`payment.events.stock-committed` 미소비) 구간을 고려해 트래픽 중에도 과매도·오염 없이 재정렬할 수 있는 동기화 방식(예: product RDB 변동 이벤트 발행 또는 안전한 차등/보정 동기화)을 검토·구현한다(`TC-3`, `TQ-3`와 연계).
+  - **검증 방법**: 운영 중 캐시 잔여 수량, 진행 중 선차감 건수, DB 확정 수량을 대조해 불일치·발산 여부를 검증하는 방법(정기 대조 잡, 관측 지표·알람, 검증 API/스크립트 등)을 정하고 구현한다.
+
+### STOCK-DECREMENT-PARALLEL — 재고 차감 병렬 처리로 변경
+
+- **현재 상태**:
+  - `PaymentTransactionCoordinator.decrementEachProduct`: `paymentOrderList`를 순차 `for` 루프로 돌며 상품마다 `findSnapshot` → `openHold` → `decrementAtomic`을 직렬 호출한다(`rejectDecrementedProducts` 되돌리기도 순차 루프). 다상품 주문일수록 상품 수에 비례해 확정 지연이 늘어난다(Redis 노드 단위 스크립트 묶기는 `STOCK-GATE-NODE-BATCHING` 참고).
+  - `StockCommandUseCase.decreaseForOrders`(`POST /api/v1/products/stock/decrease`): 역시 `commands`를 순차 `for` 루프로 처리한다(현재 저장소 내 호출처 없음).
+  - 비동기 RDB 재고 확정(`StockCommitConsumer`)의 컨슈머 동시성 1 문제는 `STOCK-COMMIT-CONSUMER-CONCURRENCY`에서 별도로 다룬다.
+- **할 일**:
+  - 다상품 주문의 선차감 처리(`PaymentTransactionCoordinator.decrementEachProduct`)를 병렬 처리(가상 스레드/`CompletableFuture` 등)로 전환할 때의 정합성·오류 처리 설계를 정하고 구현한다.
+  - 일부 상품이 `INSUFFICIENT`이거나 캐시/기록 저장소 예외가 날 때 동시 실행 중인 다른 상품 작업의 취소·완료 대기, `decrementedThisCall` 수집의 스레드 안전성, 실패 시 직접 차감분만 되돌리는 보상 정합성, 동시성 증가에 따른 DB 커넥션 풀·Redis 부하를 함께 검증한다.
 
 ### T4-A — Toxiproxy 장애 주입 시나리오
 
